@@ -4,9 +4,16 @@ import com.escalavel.pca.core.PCAAlgorithm;
 import com.escalavel.pca.model.Dataset;
 import com.escalavel.pca.model.PCAResult;
 
-/**
- * Decomposição 1: PCA paralelo com particionamento estático em blocos via ExecutorService.
- */
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+
+
+ /* particionamento em blocos via ExecutorService.*/
+ 
 public class ExecutorServicePCA implements PCAAlgorithm {
 
     @Override
@@ -17,5 +24,86 @@ public class ExecutorServicePCA implements PCAAlgorithm {
     @Override
     public PCAResult fitAndTransform(Dataset dataset, int numComponents, int numThreads) {
         throw new UnsupportedOperationException("Não implementado.");
+    }
+
+    /* Calcula a média aritmética de cada coluna dividindo as linhas em blocos contíguos equilibrados*/
+    double[] calcularMedias(Dataset dataset, ExecutorService executor, int numeroThreads) {
+        if (dataset == null) {
+            throw new IllegalArgumentException("Dataset não pode ser nulo.");
+        }
+        if (dataset.getNumRows() <= 0 || dataset.getNumCols() <= 0) {
+            throw new IllegalArgumentException("Dataset deve possuir ao menos uma linha e uma coluna.");
+        }
+        if (executor == null) {
+            throw new IllegalArgumentException("ExecutorService não pode ser nulo.");
+        }
+        if (numeroThreads <= 0) {
+            throw new IllegalArgumentException("Número de threads deve ser positivo.");
+        }
+
+        double[][] dados = dataset.getData();
+        int numLinhas = dataset.getNumRows();
+        int numColunas = dataset.getNumCols();
+
+        // Limita a quantidade de blocos ao total de linhas para evitar tarefas vazias
+        int totalBlocos = Math.min(numeroThreads, numLinhas);
+        int tamanhoBase = numLinhas / totalBlocos;
+        int resto = numLinhas % totalBlocos;
+
+        List<Future<double[]>> futuros = new ArrayList<>(totalBlocos);
+        int inicioAtual = 0;
+
+        for (int b = 0; b < totalBlocos; b++) {
+            int tamanhoBloco = tamanhoBase + (b < resto ? 1 : 0);
+            final int inicioBloco = inicioAtual;
+            final int fimBloco = inicioBloco + tamanhoBloco;
+            inicioAtual = fimBloco;
+
+            Callable<double[]> tarefa = () -> {
+                // Acumulador local da tarefa: evita contenção e condições de corrida
+                double[] somasParciais = new double[numColunas];
+                for (int i = inicioBloco; i < fimBloco; i++) {
+                    double[] linha = dados[i];
+                    for (int j = 0; j < numColunas; j++) {
+                        somasParciais[j] += linha[j];
+                    }
+                }
+                return somasParciais;
+            };
+
+            futuros.add(executor.submit(tarefa));
+        }
+
+        double[] somasTotais = new double[numColunas];
+        for (Future<double[]> futuro : futuros) {
+            try {
+                double[] somasParciais = futuro.get();
+                for (int j = 0; j < numColunas; j++) {
+                    somasTotais[j] += somasParciais[j];
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                cancelarTarefasPendentes(futuros);
+                throw new RuntimeException("Execução interrompida durante o cálculo das médias.", e);
+            } catch (ExecutionException e) {
+                cancelarTarefasPendentes(futuros);
+                throw new RuntimeException("Falha ao calcular somas parciais das médias.", e);
+            }
+        }
+
+        double[] medias = new double[numColunas];
+        for (int j = 0; j < numColunas; j++) {
+            medias[j] = somasTotais[j] / numLinhas;
+        }
+        return medias;
+    }
+
+     /* Cancela tarefas submetidas que ainda não rodaram por eventual falha*/
+    private void cancelarTarefasPendentes(List<? extends Future<?>> futuros) {
+        for (Future<?> futuro : futuros) {
+            if (!futuro.isDone()) {
+                futuro.cancel(true);
+            }
+        }
     }
 }
