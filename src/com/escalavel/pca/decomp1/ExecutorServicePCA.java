@@ -98,6 +98,81 @@ public class ExecutorServicePCA implements PCAAlgorithm {
         return medias;
     }
 
+    /* Centraliza os dados subtraindo a média de cada coluna em uma nova matriz sem alterar o Dataset original */
+    double[][] centralizarDados(
+            Dataset dataset,
+            double[] medias,
+            ExecutorService executor,
+            int numeroThreads) {
+        if (dataset == null) {
+            throw new IllegalArgumentException("Dataset não pode ser nulo.");
+        }
+        if (dataset.getNumRows() <= 0 || dataset.getNumCols() <= 0) {
+            throw new IllegalArgumentException("Dataset deve possuir ao menos uma linha e uma coluna.");
+        }
+        if (medias == null) {
+            throw new IllegalArgumentException("Vetor de médias não pode ser nulo.");
+        }
+        if (medias.length != dataset.getNumCols()) {
+            throw new IllegalArgumentException("Vetor de médias deve possuir uma posição por coluna.");
+        }
+        if (executor == null) {
+            throw new IllegalArgumentException("ExecutorService não pode ser nulo.");
+        }
+        if (numeroThreads <= 0) {
+            throw new IllegalArgumentException("Número de threads deve ser positivo.");
+        }
+
+        double[][] dados = dataset.getData();
+        int numLinhas = dataset.getNumRows();
+        int numColunas = dataset.getNumCols();
+        double[][] dadosCentralizados = new double[numLinhas][numColunas];
+
+        // Limita a quantidade de blocos ao total de linhas para evitar blocos vazios
+        int totalBlocos = Math.min(numeroThreads, numLinhas);
+        int tamanhoBase = numLinhas / totalBlocos;
+        int resto = numLinhas % totalBlocos;
+
+        List<Future<Void>> futuros = new ArrayList<>(totalBlocos);
+        int inicioAtual = 0;
+
+        for (int b = 0; b < totalBlocos; b++) {
+            int tamanhoBloco = tamanhoBase + (b < resto ? 1 : 0);
+            final int inicioBloco = inicioAtual;
+            final int fimBloco = inicioBloco + tamanhoBloco;
+            inicioAtual = fimBloco;
+
+            Callable<Void> tarefa = () -> {
+                // Cada tarefa escreve exclusivamente nas linhas atribuídas ao seu bloco
+                for (int i = inicioBloco; i < fimBloco; i++) {
+                    double[] linhaOriginal = dados[i];
+                    double[] linhaCentralizada = dadosCentralizados[i];
+                    for (int j = 0; j < numColunas; j++) {
+                        linhaCentralizada[j] = linhaOriginal[j] - medias[j];
+                    }
+                }
+                return null;
+            };
+
+            futuros.add(executor.submit(tarefa));
+        }
+
+        for (Future<Void> futuro : futuros) {
+            try {
+                futuro.get();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                cancelarTarefasPendentes(futuros);
+                throw new RuntimeException("Execução interrompida durante a centralização dos dados.", e);
+            } catch (ExecutionException e) {
+                cancelarTarefasPendentes(futuros);
+                throw new RuntimeException("Falha ao centralizar bloco de linhas.", e);
+            }
+        }
+
+        return dadosCentralizados;
+    }
+
      /* Cancela tarefas submetidas que ainda não rodaram por eventual falha*/
     private void cancelarTarefasPendentes(List<? extends Future<?>> futuros) {
         for (Future<?> futuro : futuros) {
