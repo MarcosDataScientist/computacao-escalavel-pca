@@ -11,9 +11,8 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 
+/* particionamento em blocos via ExecutorService.*/
 
- /* particionamento em blocos via ExecutorService.*/
- 
 public class ExecutorServicePCA implements PCAAlgorithm {
 
     @Override
@@ -26,7 +25,10 @@ public class ExecutorServicePCA implements PCAAlgorithm {
         throw new UnsupportedOperationException("Não implementado.");
     }
 
-    /* Calcula a média aritmética de cada coluna dividindo as linhas em blocos contíguos equilibrados*/
+    /*
+     * Calcula a média aritmética de cada coluna dividindo as linhas em blocos
+     * contíguos equilibrados
+     */
     double[] calcularMedias(Dataset dataset, ExecutorService executor, int numeroThreads) {
         if (dataset == null) {
             throw new IllegalArgumentException("Dataset não pode ser nulo.");
@@ -98,7 +100,10 @@ public class ExecutorServicePCA implements PCAAlgorithm {
         return medias;
     }
 
-    /* Centraliza os dados subtraindo a média de cada coluna em uma nova matriz sem alterar o Dataset original */
+    /*
+     * Centraliza os dados subtraindo a média de cada coluna em uma nova matriz sem
+     * alterar o Dataset original
+     */
     double[][] centralizarDados(
             Dataset dataset,
             double[] medias,
@@ -173,7 +178,10 @@ public class ExecutorServicePCA implements PCAAlgorithm {
         return dadosCentralizados;
     }
 
-    /* Calcula a matriz de covariância amostral (denominador N - 1) em paralelo por blocos de linhas */
+    /*
+     * Calcula a matriz de covariância amostral (denominador N - 1) em paralelo por
+     * blocos de linhas
+     */
     double[][] calcularCovariancia(
             double[][] dadosCentralizados,
             ExecutorService executor,
@@ -271,7 +279,7 @@ public class ExecutorServicePCA implements PCAAlgorithm {
         return covariancia;
     }
 
-     /* Cancela tarefas submetidas que ainda não rodaram por eventual falha*/
+    /* Cancela tarefas submetidas que ainda não rodaram por eventual falha */
     private void cancelarTarefasPendentes(List<? extends Future<?>> futuros) {
         for (Future<?> futuro : futuros) {
             if (!futuro.isDone()) {
