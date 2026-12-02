@@ -173,6 +173,104 @@ public class ExecutorServicePCA implements PCAAlgorithm {
         return dadosCentralizados;
     }
 
+    /* Calcula a matriz de covariância amostral (denominador N - 1) em paralelo por blocos de linhas */
+    double[][] calcularCovariancia(
+            double[][] dadosCentralizados,
+            ExecutorService executor,
+            int numeroThreads) {
+        if (dadosCentralizados == null) {
+            throw new IllegalArgumentException("Matriz de dados centralizados não pode ser nula.");
+        }
+        int numLinhas = dadosCentralizados.length;
+        if (numLinhas < 2) {
+            throw new IllegalArgumentException("Matriz deve possuir pelo menos duas linhas para covariância amostral.");
+        }
+        if (dadosCentralizados[0] == null || dadosCentralizados[0].length == 0) {
+            throw new IllegalArgumentException("Matriz deve possuir ao menos uma coluna.");
+        }
+        int numColunas = dadosCentralizados[0].length;
+        for (int i = 1; i < numLinhas; i++) {
+            if (dadosCentralizados[i] == null || dadosCentralizados[i].length != numColunas) {
+                throw new IllegalArgumentException(
+                        "Linha " + i + " possui quantidade inconsistente de colunas; esperado " + numColunas + ".");
+            }
+        }
+        if (executor == null) {
+            throw new IllegalArgumentException("ExecutorService não pode ser nulo.");
+        }
+        if (numeroThreads <= 0) {
+            throw new IllegalArgumentException("Número de threads deve ser positivo.");
+        }
+
+        // Limita a quantidade de blocos ao total de linhas para evitar blocos vazios
+        int totalBlocos = Math.min(numeroThreads, numLinhas);
+        int tamanhoBase = numLinhas / totalBlocos;
+        int resto = numLinhas % totalBlocos;
+
+        List<Future<double[][]>> futuros = new ArrayList<>(totalBlocos);
+        int inicioAtual = 0;
+
+        for (int b = 0; b < totalBlocos; b++) {
+            int tamanhoBloco = tamanhoBase + (b < resto ? 1 : 0);
+            final int inicioBloco = inicioAtual;
+            final int fimBloco = inicioBloco + tamanhoBloco;
+            inicioAtual = fimBloco;
+
+            Callable<double[][]> tarefa = () -> {
+                // Matriz parcial própria da tarefa: evita contenção e condições de corrida
+                double[][] somaParcial = new double[numColunas][numColunas];
+                for (int i = inicioBloco; i < fimBloco; i++) {
+                    double[] linha = dadosCentralizados[i];
+                    for (int colA = 0; colA < numColunas; colA++) {
+                        double valorA = linha[colA];
+                        double[] linhaParcial = somaParcial[colA];
+                        // Calcula apenas o triângulo superior por simetria
+                        for (int colB = colA; colB < numColunas; colB++) {
+                            linhaParcial[colB] += valorA * linha[colB];
+                        }
+                    }
+                }
+                return somaParcial;
+            };
+
+            futuros.add(executor.submit(tarefa));
+        }
+
+        double[][] covariancia = new double[numColunas][numColunas];
+        for (Future<double[][]> futuro : futuros) {
+            try {
+                double[][] somaParcial = futuro.get();
+                for (int colA = 0; colA < numColunas; colA++) {
+                    double[] linhaCov = covariancia[colA];
+                    double[] linhaParcial = somaParcial[colA];
+                    for (int colB = colA; colB < numColunas; colB++) {
+                        linhaCov[colB] += linhaParcial[colB];
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                cancelarTarefasPendentes(futuros);
+                throw new RuntimeException("Execução interrompida durante o cálculo da covariância.", e);
+            } catch (ExecutionException e) {
+                cancelarTarefasPendentes(futuros);
+                throw new RuntimeException("Falha ao calcular soma parcial da covariância.", e);
+            }
+        }
+
+        double denominador = numLinhas - 1.0;
+        for (int colA = 0; colA < numColunas; colA++) {
+            for (int colB = colA; colB < numColunas; colB++) {
+                double valor = covariancia[colA][colB] / denominador;
+                covariancia[colA][colB] = valor;
+                if (colB != colA) {
+                    covariancia[colB][colA] = valor;
+                }
+            }
+        }
+
+        return covariancia;
+    }
+
      /* Cancela tarefas submetidas que ainda não rodaram por eventual falha*/
     private void cancelarTarefasPendentes(List<? extends Future<?>> futuros) {
         for (Future<?> futuro : futuros) {
