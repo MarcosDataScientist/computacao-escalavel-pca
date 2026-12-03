@@ -15,6 +15,10 @@ import java.util.concurrent.Future;
 
 public class ExecutorServicePCA implements PCAAlgorithm {
 
+    private static final double TOLERANCIA_SIMETRIA_ENTRADA = 1e-9;
+    private static final double TOLERANCIA_RELATIVA_JACOBI = 1e-11;
+    private static final int MAX_VARREDURAS_JACOBI = 100;
+
     @Override
     public String getName() {
         return "executor_row_blocks";
@@ -277,6 +281,396 @@ public class ExecutorServicePCA implements PCAAlgorithm {
         }
 
         return covariancia;
+    }
+
+    /*
+     * Executa a decomposição espectral da matriz de covariância usando Jacobi
+     * paralelo em rodadas de pares disjuntos, sem alterar a matriz de entrada
+     */
+    ResultadoEspectral decomporEspectral(
+            double[][] covariancia,
+            ExecutorService executor,
+            int numeroThreads) {
+        if (covariancia == null || covariancia.length == 0) {
+            throw new IllegalArgumentException("Matriz de covariância não pode ser nula ou vazia.");
+        }
+        int dimensao = covariancia.length;
+        double escala = 0.0;
+
+        for (int i = 0; i < dimensao; i++) {
+            if (covariancia[i] == null || covariancia[i].length != dimensao) {
+                throw new IllegalArgumentException(
+                        "Matriz de covariância deve ser quadrada (" + dimensao + "x" + dimensao + ").");
+            }
+            for (int j = 0; j < dimensao; j++) {
+                double valor = covariancia[i][j];
+                if (!Double.isFinite(valor)) {
+                    throw new IllegalArgumentException(
+                            "Matriz de covariância contém valor não finito na posição [" + i + "][" + j + "].");
+                }
+                double abs = Math.abs(valor);
+                if (abs > escala) {
+                    escala = abs;
+                }
+            }
+        }
+
+        double toleranciaSimetria = TOLERANCIA_SIMETRIA_ENTRADA * Math.max(1.0, escala);
+        for (int i = 0; i < dimensao; i++) {
+            for (int j = i + 1; j < dimensao; j++) {
+                if (Math.abs(covariancia[i][j] - covariancia[j][i]) > toleranciaSimetria) {
+                    throw new IllegalArgumentException(
+                            "Matriz de covariância não é simétrica dentro da tolerância na posição ["
+                                    + i + "][" + j + "].");
+                }
+            }
+        }
+
+        if (executor == null) {
+            throw new IllegalArgumentException("ExecutorService não pode ser nulo.");
+        }
+        if (numeroThreads <= 0) {
+            throw new IllegalArgumentException("Número de threads deve ser positivo.");
+        }
+
+        // Trabalha em uma cópia simetrizada para preservar a matriz recebida
+        double[][] matrizAtual = new double[dimensao][dimensao];
+        double[][] autovetores = new double[dimensao][dimensao];
+        for (int i = 0; i < dimensao; i++) {
+            autovetores[i][i] = 1.0;
+            matrizAtual[i][i] = covariancia[i][i];
+            for (int j = i + 1; j < dimensao; j++) {
+                double mediaSimetrica = 0.5 * (covariancia[i][j] + covariancia[j][i]);
+                matrizAtual[i][j] = mediaSimetrica;
+                matrizAtual[j][i] = mediaSimetrica;
+            }
+        }
+
+        if (dimensao == 1 || escala == 0.0) {
+            return new ResultadoEspectral(extrairDiagonal(matrizAtual), autovetores);
+        }
+
+        double toleranciaConvergencia = TOLERANCIA_RELATIVA_JACOBI * escala;
+        double limiarRotacao = toleranciaConvergencia * 1e-3;
+
+        // Matrizes temporárias para evitar leituras e escritas simultâneas nas mesmas
+        // posições
+        double[][] matrizIntermediaria = new double[dimensao][dimensao];
+        double[][] matrizProxima = new double[dimensao][dimensao];
+        double[][] autovetoresProximos = new double[dimensao][dimensao];
+
+        // Programação cíclica (round-robin) para gerar rodadas de pares disjuntos
+        int tamanhoTorneio = (dimensao % 2 == 0) ? dimensao : dimensao + 1;
+        int numRodadas = tamanhoTorneio - 1;
+        int metade = tamanhoTorneio / 2;
+        int[] ordem = new int[tamanhoTorneio];
+        for (int i = 0; i < dimensao; i++) {
+            ordem[i] = i;
+        }
+        if (dimensao % 2 != 0) {
+            ordem[tamanhoTorneio - 1] = -1;
+        }
+
+        boolean convergiu = false;
+        double maiorForaDiagonal = calcularMaiorForaDiagonal(matrizAtual);
+
+        for (int varredura = 0; varredura < MAX_VARREDURAS_JACOBI; varredura++) {
+            if (maiorForaDiagonal <= toleranciaConvergencia) {
+                convergiu = true;
+                break;
+            }
+
+            for (int rodada = 0; rodada < numRodadas; rodada++) {
+                List<RotacaoJacobi> rotacoes = new ArrayList<>(metade);
+                int indiceLivre = -1;
+                boolean houveRotacao = false;
+
+                // Etapa 1 da rodada: calcula parâmetros de todas as rotações antes de alterar a
+                // matriz
+                for (int k = 0; k < metade; k++) {
+                    int idxA = ordem[k];
+                    int idxB = ordem[tamanhoTorneio - 1 - k];
+                    if (idxA == -1) {
+                        indiceLivre = idxB;
+                        continue;
+                    }
+                    if (idxB == -1) {
+                        indiceLivre = idxA;
+                        continue;
+                    }
+
+                    int p = Math.min(idxA, idxB);
+                    int q = Math.max(idxA, idxB);
+                    double apq = matrizAtual[p][q];
+
+                    if (Math.abs(apq) <= limiarRotacao) {
+                        rotacoes.add(new RotacaoJacobi(p, q, 1.0, 0.0));
+                    } else {
+                        double tau = (matrizAtual[q][q] - matrizAtual[p][p]) / (2.0 * apq);
+                        double t = (tau >= 0.0)
+                                ? 1.0 / (tau + Math.hypot(1.0, tau))
+                                : -1.0 / (-tau + Math.hypot(1.0, tau));
+                        double cosseno = 1.0 / Math.hypot(1.0, t);
+                        double seno = t * cosseno;
+                        rotacoes.add(new RotacaoJacobi(p, q, cosseno, seno));
+                        houveRotacao = true;
+                    }
+                }
+
+                if (houveRotacao) {
+                    // Fase 1: B = J^T * A (escreve somente nas linhas dos pares disjuntos em
+                    // matrizIntermediaria)
+                    if (indiceLivre >= 0) {
+                        System.arraycopy(matrizAtual[indiceLivre], 0, matrizIntermediaria[indiceLivre], 0, dimensao);
+                    }
+                    aplicarRotacoesNasLinhas(matrizAtual, matrizIntermediaria, rotacoes, dimensao, executor,
+                            numeroThreads);
+
+                    // Fase 2: A' = B * J (cada tarefa escreve somente em seu bloco contíguo de
+                    // linhas de matrizProxima)
+                    aplicarRotacoesNasColunas(
+                            matrizIntermediaria,
+                            matrizProxima,
+                            rotacoes,
+                            indiceLivre,
+                            dimensao,
+                            executor,
+                            numeroThreads,
+                            "Execução interrompida durante atualização da matriz de Jacobi.",
+                            "Falha ao aplicar rotações nas colunas da matriz.");
+                    double[][] tempMatriz = matrizAtual;
+                    matrizAtual = matrizProxima;
+                    matrizProxima = tempMatriz;
+
+                    // Fase 3: V' = V * J (mesma partição segura de linhas sobre
+                    // autovetoresProximos)
+                    aplicarRotacoesNasColunas(
+                            autovetores,
+                            autovetoresProximos,
+                            rotacoes,
+                            indiceLivre,
+                            dimensao,
+                            executor,
+                            numeroThreads,
+                            "Execução interrompida durante atualização dos autovetores.",
+                            "Falha ao atualizar colunas dos autovetores.");
+                    double[][] tempVetores = autovetores;
+                    autovetores = autovetoresProximos;
+                    autovetoresProximos = tempVetores;
+                }
+
+                // Gira os índices mantendo ordem[0] fixo para gerar a próxima rodada de pares
+                // disjuntos
+                int ultimo = ordem[tamanhoTorneio - 1];
+                for (int k = tamanhoTorneio - 1; k > 1; k--) {
+                    ordem[k] = ordem[k - 1];
+                }
+                ordem[1] = ultimo;
+            }
+
+            // Re-simetriza após cada varredura para evitar deriva de ponto flutuante
+            for (int i = 0; i < dimensao; i++) {
+                for (int j = i + 1; j < dimensao; j++) {
+                    double mediaSimetrica = 0.5 * (matrizAtual[i][j] + matrizAtual[j][i]);
+                    matrizAtual[i][j] = mediaSimetrica;
+                    matrizAtual[j][i] = mediaSimetrica;
+                }
+            }
+
+            maiorForaDiagonal = calcularMaiorForaDiagonal(matrizAtual);
+        }
+
+        if (!convergiu && maiorForaDiagonal > toleranciaConvergencia) {
+            throw new IllegalStateException(
+                    "Método de Jacobi não convergiu após " + MAX_VARREDURAS_JACOBI
+                            + " varreduras (maior valor fora da diagonal = " + maiorForaDiagonal + ").");
+        }
+
+        return new ResultadoEspectral(extrairDiagonal(matrizAtual), autovetores);
+    }
+
+    /*
+     * Aplica J^T * origem gravando apenas nas linhas p e q disjuntas da matriz
+     * destino
+     */
+    private void aplicarRotacoesNasLinhas(
+            double[][] origem,
+            double[][] destino,
+            List<RotacaoJacobi> rotacoes,
+            int dimensao,
+            ExecutorService executor,
+            int numeroThreads) {
+        int totalPares = rotacoes.size();
+        int totalBlocos = Math.min(numeroThreads, totalPares);
+        int tamanhoBase = totalPares / totalBlocos;
+        int resto = totalPares % totalBlocos;
+
+        List<Future<Void>> futuros = new ArrayList<>(totalBlocos);
+        int inicioAtual = 0;
+
+        for (int b = 0; b < totalBlocos; b++) {
+            int tamanhoBloco = tamanhoBase + (b < resto ? 1 : 0);
+            final int inicioBloco = inicioAtual;
+            final int fimBloco = inicioBloco + tamanhoBloco;
+            inicioAtual = fimBloco;
+
+            Callable<Void> tarefa = () -> {
+                for (int idx = inicioBloco; idx < fimBloco; idx++) {
+                    RotacaoJacobi rot = rotacoes.get(idx);
+                    double[] linhaOrigP = origem[rot.p];
+                    double[] linhaOrigQ = origem[rot.q];
+                    double[] linhaDestP = destino[rot.p];
+                    double[] linhaDestQ = destino[rot.q];
+                    double c = rot.cosseno;
+                    double s = rot.seno;
+
+                    for (int j = 0; j < dimensao; j++) {
+                        double vp = linhaOrigP[j];
+                        double vq = linhaOrigQ[j];
+                        linhaDestP[j] = c * vp - s * vq;
+                        linhaDestQ[j] = s * vp + c * vq;
+                    }
+                }
+                return null;
+            };
+
+            futuros.add(executor.submit(tarefa));
+        }
+
+        aguardarTarefas(
+                futuros,
+                "Execução interrompida durante aplicação das rotações nas linhas.",
+                "Falha ao aplicar rotações nas linhas da matriz.");
+    }
+
+    /*
+     * Aplica origem * J dividindo as linhas em blocos contíguos sem escritas
+     * concorrentes
+     */
+    private void aplicarRotacoesNasColunas(
+            double[][] origem,
+            double[][] destino,
+            List<RotacaoJacobi> rotacoes,
+            int indiceLivre,
+            int dimensao,
+            ExecutorService executor,
+            int numeroThreads,
+            String mensagemInterrupcao,
+            String mensagemFalha) {
+        int totalBlocos = Math.min(numeroThreads, dimensao);
+        int tamanhoBase = dimensao / totalBlocos;
+        int resto = dimensao % totalBlocos;
+
+        List<Future<Void>> futuros = new ArrayList<>(totalBlocos);
+        int inicioAtual = 0;
+
+        for (int b = 0; b < totalBlocos; b++) {
+            int tamanhoBloco = tamanhoBase + (b < resto ? 1 : 0);
+            final int inicioBloco = inicioAtual;
+            final int fimBloco = inicioBloco + tamanhoBloco;
+            inicioAtual = fimBloco;
+
+            Callable<Void> tarefa = () -> {
+                for (int i = inicioBloco; i < fimBloco; i++) {
+                    double[] linhaOrigem = origem[i];
+                    double[] linhaDestino = destino[i];
+
+                    for (RotacaoJacobi rot : rotacoes) {
+                        double vp = linhaOrigem[rot.p];
+                        double vq = linhaOrigem[rot.q];
+                        linhaDestino[rot.p] = rot.cosseno * vp - rot.seno * vq;
+                        linhaDestino[rot.q] = rot.seno * vp + rot.cosseno * vq;
+                    }
+                    if (indiceLivre >= 0) {
+                        linhaDestino[indiceLivre] = linhaOrigem[indiceLivre];
+                    }
+                }
+                return null;
+            };
+
+            futuros.add(executor.submit(tarefa));
+        }
+
+        aguardarTarefas(futuros, mensagemInterrupcao, mensagemFalha);
+    }
+
+    /*
+     * Aguarda todas as tarefas da fase, tratando interrupção e falhas de execução
+     */
+    private void aguardarTarefas(
+            List<Future<Void>> futuros,
+            String mensagemInterrupcao,
+            String mensagemFalha) {
+        for (Future<Void> futuro : futuros) {
+            try {
+                futuro.get();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                cancelarTarefasPendentes(futuros);
+                throw new RuntimeException(mensagemInterrupcao, e);
+            } catch (ExecutionException e) {
+                cancelarTarefasPendentes(futuros);
+                throw new RuntimeException(mensagemFalha, e);
+            }
+        }
+    }
+
+    private double calcularMaiorForaDiagonal(double[][] matriz) {
+        int dimensao = matriz.length;
+        double maior = 0.0;
+        for (int i = 0; i < dimensao; i++) {
+            for (int j = i + 1; j < dimensao; j++) {
+                double abs = Math.abs(matriz[i][j]);
+                if (abs > maior) {
+                    maior = abs;
+                }
+            }
+        }
+        return maior;
+    }
+
+    private double[] extrairDiagonal(double[][] matriz) {
+        double[] diagonal = new double[matriz.length];
+        for (int i = 0; i < matriz.length; i++) {
+            diagonal[i] = matriz[i][i];
+        }
+        return diagonal;
+    }
+
+    /*
+     * Resultado da decomposição espectral: autovalores não ordenados e autovetores
+     * por coluna
+     */
+    static final class ResultadoEspectral {
+        private final double[] autovalores;
+        private final double[][] autovetores;
+
+        ResultadoEspectral(double[] autovalores, double[][] autovetores) {
+            this.autovalores = autovalores;
+            this.autovetores = autovetores;
+        }
+
+        double[] getAutovalores() {
+            return autovalores;
+        }
+
+        double[][] getAutovetores() {
+            return autovetores;
+        }
+    }
+
+    private static final class RotacaoJacobi {
+        private final int p;
+        private final int q;
+        private final double cosseno;
+        private final double seno;
+
+        private RotacaoJacobi(int p, int q, double cosseno, double seno) {
+            this.p = p;
+            this.q = q;
+            this.cosseno = cosseno;
+            this.seno = seno;
+        }
     }
 
     /* Cancela tarefas submetidas que ainda não rodaram por eventual falha */
