@@ -89,10 +89,114 @@ public class ForkJoinPCA implements PCAAlgorithm {
                 }
             }
 
-            throw new UnsupportedOperationException("Etapas 5 a 7 ainda não implementadas");
+            // Etapa 5a: autovalores e autovetores (Jacobi sequencial)
+            final double[][] a = new double[d][];
+            for (int i = 0; i < d; i++) {
+                a[i] = cov[i].clone();      // cópia: o Jacobi destrói a matriz, e o cov vai no resultado
+            }
+            final double[][] v = new double[d][d];
+            for (int i = 0; i < d; i++) {
+                v[i][i] = 1.0;              // identidade
+            }
+            jacobiSequencial(a, v);
+            // Agora: a[j][j] = autovalor j, e a coluna j de v = autovetor j
+
+            if (DEBUG) {
+                double[] autovaloresDebug = new double[d];
+                for (int j = 0; j < d; j++) {
+                    autovaloresDebug[j] = a[j][j];
+                }
+                java.util.Arrays.sort(autovaloresDebug);   // crescente (só para conferir)
+                System.out.print("5 maiores autovalores =");
+                for (int c = 0; c < Math.min(5, d); c++) {
+                    System.out.print(" " + autovaloresDebug[d - 1 - c]);
+                }
+                System.out.println();
+            }
+
+            throw new UnsupportedOperationException("Etapas 6 e 7 ainda não implementadas");
         } finally {
             pool.shutdown();
         }
+    }
+
+    // ===================== Jacobi (Etapa 5) =====================
+
+    private static final int MAX_VARREDURAS = 100;
+    private static final double TOLERANCIA = 1e-12;
+
+    /**
+     * Etapa 5a: Jacobi cíclico sequencial.
+     * Diagonaliza a matriz simétrica a (in-place) e acumula as rotações em v.
+     * No fim, a[j][j] são os autovalores e as colunas de v, os autovetores.
+     */
+    private static void jacobiSequencial(double[][] a, double[][] v) {
+        int d = a.length;
+        double limite = TOLERANCIA * TOLERANCIA * somaQuadrados(a, true);
+        if (limite == 0.0) {
+            return;                                     // matriz toda zero: nada a fazer
+        }
+
+        for (int varredura = 0; varredura < MAX_VARREDURAS; varredura++) {
+            if (somaQuadrados(a, false) <= limite) {
+                return;                                 // fora da diagonal já é praticamente zero
+            }
+            for (int p = 0; p < d - 1; p++) {
+                for (int q = p + 1; q < d; q++) {
+                    rotacionar(a, v, p, q);
+                }
+            }
+        }
+    }
+
+    /** Soma dos quadrados dos elementos; com incluirDiagonal = false, só os de fora da diagonal. */
+    private static double somaQuadrados(double[][] a, boolean incluirDiagonal) {
+        double soma = 0.0;
+        for (int i = 0; i < a.length; i++) {
+            for (int j = 0; j < a.length; j++) {
+                if (i == j && !incluirDiagonal) {
+                    continue;
+                }
+                soma += a[i][j] * a[i][j];
+            }
+        }
+        return soma;
+    }
+
+    /** Uma rotação de Jacobi que zera a[p][q] (e a[q][p]). */
+    private static void rotacionar(double[][] a, double[][] v, int p, int q) {
+        if (Math.abs(a[p][q]) < 1e-300) {
+            return;                                     // já é zero
+        }
+        double theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+        double t = (theta == 0.0) ? 1.0
+                : Math.signum(theta) / (Math.abs(theta) + Math.sqrt(theta * theta + 1.0));
+        double c = 1.0 / Math.sqrt(t * t + 1.0);
+        double s = t * c;
+        int d = a.length;
+
+        // Linhas p e q de A
+        for (int j = 0; j < d; j++) {
+            double ap = a[p][j];
+            double aq = a[q][j];
+            a[p][j] = c * ap - s * aq;
+            a[q][j] = s * ap + c * aq;
+        }
+        // Colunas p e q de A e de V
+        for (int i = 0; i < d; i++) {
+            double ap = a[i][p];
+            double aq = a[i][q];
+            a[i][p] = c * ap - s * aq;
+            a[i][q] = s * ap + c * aq;
+
+            double vp = v[i][p];
+            double vq = v[i][q];
+            v[i][p] = c * vp - s * vq;
+            v[i][q] = s * vp + c * vq;
+        }
+        // Remove o resíduo numérico do elemento que acabou de ser anulado
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
     }
 
     // ===================== Tarefas Fork/Join =====================
