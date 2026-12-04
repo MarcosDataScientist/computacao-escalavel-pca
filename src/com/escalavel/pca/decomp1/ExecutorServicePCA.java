@@ -5,10 +5,12 @@ import com.escalavel.pca.model.Dataset;
 import com.escalavel.pca.model.PCAResult;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 /* particionamento em blocos via ExecutorService.*/
@@ -26,7 +28,69 @@ public class ExecutorServicePCA implements PCAAlgorithm {
 
     @Override
     public PCAResult fitAndTransform(Dataset dataset, int numComponents, int numThreads) {
-        throw new UnsupportedOperationException("Não implementado.");
+        if (dataset == null) {
+            throw new IllegalArgumentException("Dataset não pode ser nulo.");
+        }
+        int n = dataset.getNumRows();
+        int d = dataset.getNumCols();
+        if (n < 2) {
+            throw new IllegalArgumentException("Número de amostras tem que ser pelo menos 2.");
+        }
+        if (numComponents < 1 || numComponents > d) {
+            throw new IllegalArgumentException("Número de componentes deve estar entre 1 e " + d + ".");
+        }
+        if (numThreads < 1) {
+            throw new IllegalArgumentException("Número de threads deve ser positivo.");
+        }
+
+        ExecutorService executor = Executors.newFixedThreadPool(numThreads);
+        try {
+            long t0 = System.nanoTime();
+            double[] means = calcularMedias(dataset, executor, numThreads);
+            long tMean = System.nanoTime() - t0;
+
+            long t1 = System.nanoTime();
+            double[][] centered = centralizarDados(dataset, means, executor, numThreads);
+            long tCenter = System.nanoTime() - t1;
+
+            long t2 = System.nanoTime();
+            double[][] cov = calcularCovariancia(centered, executor, numThreads);
+            long tCov = System.nanoTime() - t2;
+
+            long t3 = System.nanoTime();
+            ResultadoEspectral espectro = decomporEspectral(cov, executor, numThreads);
+            long tJacobi = System.nanoTime() - t3;
+
+            long t4 = System.nanoTime();
+            ResultadoTopK topK = selecionarTopK(espectro, numComponents, executor, numThreads);
+            long tTopK = System.nanoTime() - t4;
+
+            long t5 = System.nanoTime();
+            double[][] projected = projetarDados(centered, topK.eigenvectors, numComponents, executor, numThreads);
+            long tProj = System.nanoTime() - t5;
+
+            PCAResult result = new PCAResult(
+                    getName(),
+                    n,
+                    d,
+                    numComponents,
+                    numThreads,
+                    means,
+                    cov,
+                    topK.eigenvalues,
+                    topK.eigenvectors,
+                    topK.explainedVarianceRatio,
+                    projected);
+            result.setStageNanos("mean", tMean);
+            result.setStageNanos("center", tCenter);
+            result.setStageNanos("cov", tCov);
+            result.setStageNanos("jacobi", tJacobi);
+            result.setStageNanos("topk", tTopK);
+            result.setStageNanos("proj", tProj);
+            return result;
+        } finally {
+            executor.shutdown();
+        }
     }
 
     /*
@@ -670,6 +734,185 @@ public class ExecutorServicePCA implements PCAAlgorithm {
             this.q = q;
             this.cosseno = cosseno;
             this.seno = seno;
+        }
+    }
+
+    /*
+     * Seleciona os k maiores autovalores em paralelo por blocos e monta autovetores [D][k]
+     */
+    ResultadoTopK selecionarTopK(
+            ResultadoEspectral espectro,
+            int numComponents,
+            ExecutorService executor,
+            int numeroThreads) {
+        double[] autovalores = espectro.getAutovalores();
+        double[][] matrizAutovetores = espectro.getAutovetores();
+        int dimensao = autovalores.length;
+
+        int totalBlocos = Math.min(numeroThreads, dimensao);
+        int tamanhoBase = dimensao / totalBlocos;
+        int resto = dimensao % totalBlocos;
+
+        List<Future<int[]>> futuros = new ArrayList<>(totalBlocos);
+        int inicioAtual = 0;
+
+        for (int b = 0; b < totalBlocos; b++) {
+            int tamanhoBloco = tamanhoBase + (b < resto ? 1 : 0);
+            final int inicioBloco = inicioAtual;
+            final int fimBloco = inicioBloco + tamanhoBloco;
+            inicioAtual = fimBloco;
+
+            Callable<int[]> tarefa = () -> {
+                int[] indices = new int[tamanhoBloco];
+                for (int t = 0; t < tamanhoBloco; t++) {
+                    int candidato = inicioBloco + t;
+                    int pos = t;
+                    while (pos > 0 && veioAntesTopK(autovalores, candidato, indices[pos - 1])) {
+                        indices[pos] = indices[pos - 1];
+                        pos--;
+                    }
+                    indices[pos] = candidato;
+                }
+                return Arrays.copyOf(indices, Math.min(numComponents, tamanhoBloco));
+            };
+
+            futuros.add(executor.submit(tarefa));
+        }
+
+        int[] topIndices = new int[0];
+        for (Future<int[]> futuro : futuros) {
+            try {
+                int[] parcial = futuro.get();
+                topIndices = juntarTopK(autovalores, topIndices, parcial, numComponents);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                cancelarTarefasPendentes(futuros);
+                throw new RuntimeException("Execução interrompida durante seleção top-k.", e);
+            } catch (ExecutionException e) {
+                cancelarTarefasPendentes(futuros);
+                throw new RuntimeException("Falha ao selecionar top-k autovalores.", e);
+            }
+        }
+
+        double totalVariancia = 0.0;
+        for (double val : autovalores) {
+            totalVariancia += val;
+        }
+
+        double[] eigenvalues = new double[numComponents];
+        double[] explainedVarianceRatio = new double[numComponents];
+        double[][] eigenvectors = new double[numComponents][dimensao];
+
+        for (int c = 0; c < numComponents; c++) {
+            int idx = topIndices[c];
+            eigenvalues[c] = autovalores[idx];
+            explainedVarianceRatio[c] = (totalVariancia > 0.0) ? eigenvalues[c] / totalVariancia : 0.0;
+            for (int j = 0; j < dimensao; j++) {
+                eigenvectors[c][j] = matrizAutovetores[j][idx];
+            }
+            fixarSinalLinha(eigenvectors[c]);
+        }
+
+        return new ResultadoTopK(eigenvalues, eigenvectors, explainedVarianceRatio);
+    }
+
+    private static boolean veioAntesTopK(double[] valores, int idxA, int idxB) {
+        if (valores[idxA] != valores[idxB]) {
+            return valores[idxA] > valores[idxB];
+        }
+        return idxA < idxB;
+    }
+
+    private static int[] juntarTopK(double[] valores, int[] a, int[] b, int k) {
+        int limite = Math.min(k, a.length + b.length);
+        int[] resultado = new int[limite];
+        int ia = 0;
+        int ib = 0;
+        for (int p = 0; p < limite; p++) {
+            if (ib >= b.length || (ia < a.length && veioAntesTopK(valores, a[ia], b[ib]))) {
+                resultado[p] = a[ia++];
+            } else {
+                resultado[p] = b[ib++];
+            }
+        }
+        return resultado;
+    }
+
+    private static void fixarSinalLinha(double[] vetor) {
+        int maior = 0;
+        for (int j = 1; j < vetor.length; j++) {
+            if (Math.abs(vetor[j]) > Math.abs(vetor[maior])) {
+                maior = j;
+            }
+        }
+        if (vetor[maior] < 0.0) {
+            for (int j = 0; j < vetor.length; j++) {
+                vetor[j] = -vetor[j];
+            }
+        }
+    }
+
+    /*
+     * Projeta os dados centralizados Z = X_c * W_k em blocos disjuntos de linhas
+     */
+    double[][] projetarDados(
+            double[][] dadosCentralizados,
+            double[][] eigenvectors,
+            int numComponents,
+            ExecutorService executor,
+            int numeroThreads) {
+        int numLinhas = dadosCentralizados.length;
+        int numColunas = dadosCentralizados[0].length;
+
+        double[][] projetados = new double[numLinhas][numComponents];
+        int totalBlocos = Math.min(numeroThreads, numLinhas);
+        int tamanhoBase = numLinhas / totalBlocos;
+        int resto = numLinhas % totalBlocos;
+
+        List<Future<Void>> futuros = new ArrayList<>(totalBlocos);
+        int inicioAtual = 0;
+
+        for (int b = 0; b < totalBlocos; b++) {
+            int tamanhoBloco = tamanhoBase + (b < resto ? 1 : 0);
+            final int inicioBloco = inicioAtual;
+            final int fimBloco = inicioBloco + tamanhoBloco;
+            inicioAtual = fimBloco;
+
+            Callable<Void> tarefa = () -> {
+                for (int i = inicioBloco; i < fimBloco; i++) {
+                    double[] linha = dadosCentralizados[i];
+                    double[] destino = projetados[i];
+                    for (int c = 0; c < numComponents; c++) {
+                        double[] comp = eigenvectors[c];
+                        double acc = 0.0;
+                        for (int j = 0; j < numColunas; j++) {
+                            acc += linha[j] * comp[j];
+                        }
+                        destino[c] = acc;
+                    }
+                }
+                return null;
+            };
+
+            futuros.add(executor.submit(tarefa));
+        }
+
+        aguardarTarefas(
+                futuros,
+                "Execução interrompida durante projeção dos dados.",
+                "Falha ao projetar os dados nos componentes principais.");
+        return projetados;
+    }
+
+    private static final class ResultadoTopK {
+        private final double[] eigenvalues;
+        private final double[][] eigenvectors;
+        private final double[] explainedVarianceRatio;
+
+        private ResultadoTopK(double[] eigenvalues, double[][] eigenvectors, double[] explainedVarianceRatio) {
+            this.eigenvalues = eigenvalues;
+            this.eigenvectors = eigenvectors;
+            this.explainedVarianceRatio = explainedVarianceRatio;
         }
     }
 
