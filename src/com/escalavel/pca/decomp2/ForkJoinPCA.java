@@ -50,19 +50,23 @@ public class ForkJoinPCA implements PCAAlgorithm {
         // Criar o pool e garantir que ele seja fechado
         ForkJoinPool pool = new ForkJoinPool(Math.max(1, numThreads));
         try {
+            long t0 = System.nanoTime();
             // Etapa 2: média
             final double[] means = pool.invoke(new MediaTask(data, 0, n, d, threshold));
             for (int j = 0; j < d; j++) {
                 means[j] /= n;
             }
+            long t1 = System.nanoTime();
 
             if (DEBUG) {
                 System.out.println("medias[0..2] = " + means[0] + ", " + means[1] + ", " + means[2]);
             }
 
             // Etapa 3: centralização (cópia; o Dataset original não é alterado)
+            long tCenter0 = System.nanoTime();
             final double[][] centered = new double[n][];
             pool.invoke(new CentralizaTask(data, centered, means, 0, n, d, threshold));
+            long tCenter1 = System.nanoTime();
 
             if (DEBUG) {
                 double somaColuna0 = 0.0;
@@ -73,6 +77,7 @@ public class ForkJoinPCA implements PCAAlgorithm {
             }
 
             // Etapa 4: covariância
+            long tCov0 = System.nanoTime();
             final double[][] cov = pool.invoke(new CovarianciaTask(centered, 0, n, d, threshold));
             for (int a = 0; a < d; a++) {
                 for (int b = a; b < d; b++) {
@@ -80,6 +85,7 @@ public class ForkJoinPCA implements PCAAlgorithm {
                     cov[b][a] = cov[a][b];
                 }
             }
+            long tCov1 = System.nanoTime();
 
             if (DEBUG) {
                 System.out.println("cov[0][0] = " + cov[0][0]);
@@ -90,6 +96,7 @@ public class ForkJoinPCA implements PCAAlgorithm {
             }
 
             // Etapa 5: autovalores e autovetores (Jacobi paralelo em pares disjuntos)
+            long tJacobi0 = System.nanoTime();
             final double[][] a = new double[d][];
             for (int i = 0; i < d; i++) {
                 a[i] = cov[i].clone();      // cópia: o Jacobi destrói a matriz, e o cov vai no resultado
@@ -99,9 +106,11 @@ public class ForkJoinPCA implements PCAAlgorithm {
                 v[i][i] = 1.0;              // identidade
             }
             jacobiParalelo(pool, a, v);
+            long tJacobi1 = System.nanoTime();
             // Agora: a[j][j] = autovalor j, e a coluna j de v = autovetor j
 
             // Etapa 6: ordenação / seleção top-k
+            long tTopk0 = System.nanoTime();
             final int k = numComponents;
             final double[] autovalores = new double[d];
             double total = 0.0;
@@ -123,6 +132,7 @@ public class ForkJoinPCA implements PCAAlgorithm {
                 }
                 fixarSinal(components[c]);
             }
+            long tTopk1 = System.nanoTime();
 
             if (DEBUG) {
                 System.out.println("eigenvalues = " + java.util.Arrays.toString(eigenvalues));
@@ -132,8 +142,10 @@ public class ForkJoinPCA implements PCAAlgorithm {
             }
 
             // Etapa 7: projeção dos dados nos k componentes
+            long tProj0 = System.nanoTime();
             final double[][] transformed = new double[n][];
             pool.invoke(new ProjecaoTask(centered, components, transformed, 0, n, d, k, threshold));
+            long tProj1 = System.nanoTime();
 
             if (DEBUG) {
                 double variancia0 = 0.0;
@@ -145,8 +157,15 @@ public class ForkJoinPCA implements PCAAlgorithm {
                 System.out.println("transformed[0] = " + java.util.Arrays.toString(transformed[0]));
             }
 
-            return new PCAResult(getName(), n, d, k, numThreads, means, cov,
+            PCAResult result = new PCAResult(getName(), n, d, k, numThreads, means, cov,
                     eigenvalues, components, explainedVarianceRatio, transformed);
+            result.setStageNanos("mean", t1 - t0);
+            result.setStageNanos("center", tCenter1 - tCenter0);
+            result.setStageNanos("cov", tCov1 - tCov0);
+            result.setStageNanos("jacobi", tJacobi1 - tJacobi0);
+            result.setStageNanos("topk", tTopk1 - tTopk0);
+            result.setStageNanos("proj", tProj1 - tProj0);
+            return result;
         } finally {
             pool.shutdown();
         }
