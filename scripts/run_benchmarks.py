@@ -20,6 +20,7 @@ RESULTS_DIR = ROOT_DIR / "results"
 
 DEFAULT_SIZES = [10_000, 30_000, 50_000, 70_000, 90_000, 110_000, 130_000, 150_000]
 DECOMPS = ["executor", "forkjoin"]
+STAGE_KEYS = ["mean_ms", "center_ms", "cov_ms", "jacobi_ms", "topk_ms", "proj_ms"]
 
 
 def compile_java():
@@ -108,6 +109,7 @@ def main():
         for size in args.sizes:
             for decomp in DECOMPS:
                 times = []
+                stage_times = {sk: [] for sk in STAGE_KEYS}
                 algo_name = decomp
                 cols = 0
                 for rep in range(1, args.repeats + 1):
@@ -132,7 +134,8 @@ def main():
                     algo_name = metrics["decomp"]
                     cols = int(metrics["cols"])
                     times.append(algo_ms)
-                    raw_rows.append({
+
+                    raw_entry = {
                         "dataset": ds_name,
                         "rows": size,
                         "cols": cols,
@@ -142,7 +145,13 @@ def main():
                         "repeat": rep,
                         "io_ms": f"{io_ms:.3f}",
                         "algo_ms": f"{algo_ms:.4f}",
-                    })
+                    }
+                    for sk in STAGE_KEYS:
+                        val = float(metrics[sk])
+                        stage_times[sk].append(val)
+                        raw_entry[f"stage_{sk}"] = f"{val:.4f}"
+                    raw_rows.append(raw_entry)
+
                     print(
                         f"[{ds_name}] n={size:>6} | {decomp:<8} | rep {rep}/{args.repeats} "
                         f"| algo={algo_ms:.3f} ms (io={io_ms:.1f} ms)"
@@ -151,7 +160,7 @@ def main():
                 mean_ms = statistics.mean(times)
                 median_ms = statistics.median(times)
                 std_ms = statistics.stdev(times) if len(times) > 1 else 0.0
-                summary_rows.append({
+                summary_entry = {
                     "dataset": ds_name,
                     "rows": size,
                     "cols": cols,
@@ -164,7 +173,10 @@ def main():
                     "std_ms": f"{std_ms:.4f}",
                     "min_ms": f"{min(times):.4f}",
                     "max_ms": f"{max(times):.4f}",
-                })
+                }
+                for sk in STAGE_KEYS:
+                    summary_entry[f"stage_{sk}"] = f"{statistics.mean(stage_times[sk]):.4f}"
+                summary_rows.append(summary_entry)
 
     raw_csv = RESULTS_DIR / "benchmark_raw.csv"
     with open(raw_csv, "w", newline="", encoding="utf-8") as f:
