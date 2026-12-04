@@ -1,5 +1,9 @@
 package com.escalavel.pca.model;
 
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
 /**
  * Formato de saída padronizado para todas as decomposições de PCA.
  */
@@ -16,6 +20,7 @@ public class PCAResult {
     private final double[] explainedVarianceRatio;
     private final double[][] transformedData;
     private long elapsedNanos;
+    private final Map<String, Long> stageNanos = new LinkedHashMap<>();
 
     public PCAResult(
             String algorithmName,
@@ -96,5 +101,17 @@ public class PCAResult {
 
     public double getElapsedMillis() {
         return elapsedNanos / 1_000_000.0;
+    }
+
+    public void setStageNanos(String stage, long nanos) {
+        stageNanos.put(stage, nanos);
+    }
+
+    public Map<String, Long> getStageNanos() {
+        return Collections.unmodifiableMap(stageNanos);
+    }
+
+    public double getStageMillis(String stage) {
+        return stageNanos.getOrDefault(stage, 0L) / 1_000_000.0;
     }
 }

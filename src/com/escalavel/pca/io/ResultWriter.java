@@ -32,14 +32,20 @@ public final class ResultWriter {
     public static void printBenchmark(PCAResult result, long ioNanos) {
         System.out.printf(
                 Locale.US,
-                "BENCHMARK|decomp=%s|rows=%d|cols=%d|components=%d|threads=%d|io_ms=%.3f|algo_ms=%.4f%n",
+                "BENCHMARK|decomp=%s|rows=%d|cols=%d|components=%d|threads=%d|io_ms=%.3f|algo_ms=%.4f|mean_ms=%.4f|center_ms=%.4f|cov_ms=%.4f|jacobi_ms=%.4f|topk_ms=%.4f|proj_ms=%.4f%n",
                 result.getAlgorithmName(),
                 result.getNumRows(),
                 result.getNumCols(),
                 result.getNumComponents(),
                 result.getNumThreads(),
                 ioNanos / 1_000_000.0,
-                result.getElapsedMillis());
+                result.getElapsedMillis(),
+                result.getStageMillis("mean"),
+                result.getStageMillis("center"),
+                result.getStageMillis("cov"),
+                result.getStageMillis("jacobi"),
+                result.getStageMillis("topk"),
+                result.getStageMillis("proj"));
     }
 
     private static void writeSummaryJson(Path outFile, PCAResult r) throws IOException {
@@ -52,6 +58,14 @@ public final class ResultWriter {
         sb.append(String.format(Locale.US, "  \"numThreads\": %d,\n", r.getNumThreads()));
         sb.append(String.format(Locale.US, "  \"elapsedNanos\": %d,\n", r.getElapsedNanos()));
         sb.append(String.format(Locale.US, "  \"elapsedMillis\": %.4f,\n", r.getElapsedMillis()));
+        sb.append("  \"stageMillis\": {\n");
+        sb.append(String.format(Locale.US, "    \"mean\": %.4f,\n", r.getStageMillis("mean")));
+        sb.append(String.format(Locale.US, "    \"center\": %.4f,\n", r.getStageMillis("center")));
+        sb.append(String.format(Locale.US, "    \"cov\": %.4f,\n", r.getStageMillis("cov")));
+        sb.append(String.format(Locale.US, "    \"jacobi\": %.4f,\n", r.getStageMillis("jacobi")));
+        sb.append(String.format(Locale.US, "    \"topk\": %.4f,\n", r.getStageMillis("topk")));
+        sb.append(String.format(Locale.US, "    \"proj\": %.4f\n", r.getStageMillis("proj")));
+        sb.append("  },\n");
         sb.append("  \"eigenvalues\": ").append(formatArray(r.getEigenvalues())).append(",\n");
         sb.append("  \"explainedVarianceRatio\": ").append(formatArray(r.getExplainedVarianceRatio())).append("\n");
         sb.append("}\n");
