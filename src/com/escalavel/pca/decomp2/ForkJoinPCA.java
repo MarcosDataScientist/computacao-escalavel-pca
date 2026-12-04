@@ -89,7 +89,7 @@ public class ForkJoinPCA implements PCAAlgorithm {
                 }
             }
 
-            // Etapa 5a: autovalores e autovetores (Jacobi sequencial)
+            // Etapa 5: autovalores e autovetores (Jacobi paralelo em pares disjuntos)
             final double[][] a = new double[d][];
             for (int i = 0; i < d; i++) {
                 a[i] = cov[i].clone();      // cópia: o Jacobi destrói a matriz, e o cov vai no resultado
@@ -98,7 +98,7 @@ public class ForkJoinPCA implements PCAAlgorithm {
             for (int i = 0; i < d; i++) {
                 v[i][i] = 1.0;              // identidade
             }
-            jacobiSequencial(a, v);
+            jacobiParalelo(pool, a, v);
             // Agora: a[j][j] = autovalor j, e a coluna j de v = autovetor j
 
             // Etapa 6: ordenação / seleção top-k
@@ -131,18 +131,34 @@ public class ForkJoinPCA implements PCAAlgorithm {
                         java.util.Arrays.copyOf(components[0], Math.min(10, d))));
             }
 
-            throw new UnsupportedOperationException("Etapa 7 ainda não implementada");
+            // Etapa 7: projeção dos dados nos k componentes
+            final double[][] transformed = new double[n][];
+            pool.invoke(new ProjecaoTask(centered, components, transformed, 0, n, d, k, threshold));
+
+            if (DEBUG) {
+                double variancia0 = 0.0;
+                for (int i = 0; i < n; i++) {
+                    variancia0 += transformed[i][0] * transformed[i][0];
+                }
+                variancia0 /= (n - 1);
+                System.out.println("variancia da coluna 0 projetada (deve ser = eigenvalues[0]) = " + variancia0);
+                System.out.println("transformed[0] = " + java.util.Arrays.toString(transformed[0]));
+            }
+
+            return new PCAResult(getName(), n, d, k, numThreads, means, cov,
+                    eigenvalues, components, explainedVarianceRatio, transformed);
         } finally {
             pool.shutdown();
         }
     }
 
     /**
-     * Limiar das etapas que trabalham sobre as D colunas (top-k e, depois, o Jacobi paralelo).
-     * PROVISÓRIO: o --threshold é pensado para as 150 mil linhas; com só 54 valores ele
-     * nunca dividiria. A decisão final (fixo ou derivado do --threshold) ainda está em aberto.
+     * Limiar das etapas que trabalham sobre as D colunas (top-k e Jacobi paralelo).
+     * O --threshold é pensado para as 150 mil linhas; com só 54 colunas (27 pares por
+     * rodada do Jacobi) ele nunca dividiria. Por isso estas etapas usam um limiar próprio,
+     * fixo: no máximo 4 pares (ou 4 linhas) por folha.
      */
-    private static final int LIMIAR_PEQUENO = 8;
+    private static final int LIMIAR_PEQUENO = 4;
 
     // ===================== Jacobi (Etapa 5) =====================
 
@@ -150,7 +166,7 @@ public class ForkJoinPCA implements PCAAlgorithm {
     private static final double TOLERANCIA = 1e-12;
 
     /**
-     * Etapa 5a: Jacobi cíclico sequencial.
+     * Etapa 5a: Jacobi cíclico sequencial (versão de referência; o fitAndTransform usa o jacobiParalelo).
      * Diagonaliza a matriz simétrica a (in-place) e acumula as rotações em v.
      * No fim, a[j][j] são os autovalores e as colunas de v, os autovetores.
      */
@@ -221,6 +237,94 @@ public class ForkJoinPCA implements PCAAlgorithm {
         // Remove o resíduo numérico do elemento que acabou de ser anulado
         a[p][q] = 0.0;
         a[q][p] = 0.0;
+    }
+
+    /**
+     * Etapa 5b: Jacobi paralelo com pares disjuntos (ordenação round-robin).
+     *
+     * Em cada rodada há d/2 pares (p, q) sem índices em comum. Como cada rotação só
+     * mexe nas linhas e colunas p e q, rotações de pares disjuntos podem ser aplicadas
+     * ao mesmo tempo:
+     *   1. ângulos de todos os pares, calculados a partir da matriz atual (sequencial, barato);
+     *   2. LinhasTask:  A = J^T A  (cada par atualiza as linhas p e q — linhas disjuntas);
+     *   3. ColunasTask: A = A J e V = V J (cada folha aplica todas as rotações às suas linhas).
+     * O invoke de cada fase só retorna quando ela termina (barreira entre 2 e 3).
+     * Uma varredura = d - 1 rodadas (m - 1, com m par), cobrindo todos os pares uma vez.
+     */
+    private static void jacobiParalelo(ForkJoinPool pool, double[][] a, double[][] v) {
+        final int d = a.length;
+        if (d < 2) {
+            return;
+        }
+        final int m = (d % 2 == 0) ? d : d + 1;   // se d for ímpar, o índice d é um "fantasma"
+        int[] ordem = new int[m];
+        for (int i = 0; i < m; i++) {
+            ordem[i] = i;
+        }
+
+        double limite = TOLERANCIA * TOLERANCIA * somaQuadrados(a, true);
+        if (limite == 0.0) {
+            return;
+        }
+
+        final int maxPares = m / 2;
+        final int[] ps = new int[maxPares];
+        final int[] qs = new int[maxPares];
+        final double[] cs = new double[maxPares];
+        final double[] ss = new double[maxPares];
+
+        for (int varredura = 0; varredura < MAX_VARREDURAS; varredura++) {
+            if (somaQuadrados(a, false) <= limite) {
+                return;
+            }
+            for (int rodada = 0; rodada < m - 1; rodada++) {
+                // 1. Pares desta rodada e seus ângulos
+                int numPares = 0;
+                for (int i = 0; i < m / 2; i++) {
+                    int p = Math.min(ordem[i], ordem[m - 1 - i]);
+                    int q = Math.max(ordem[i], ordem[m - 1 - i]);
+                    if (q >= d || Math.abs(a[p][q]) < 1e-300) {
+                        continue;   // par com o fantasma, ou elemento já zerado
+                    }
+                    double theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+                    double t = (theta == 0.0) ? 1.0
+                            : Math.signum(theta) / (Math.abs(theta) + Math.sqrt(theta * theta + 1.0));
+                    double c = 1.0 / Math.sqrt(t * t + 1.0);
+                    ps[numPares] = p;
+                    qs[numPares] = q;
+                    cs[numPares] = c;
+                    ss[numPares] = t * c;
+                    numPares++;
+                }
+                girarOrdem(ordem);
+
+                if (numPares == 0) {
+                    continue;
+                }
+
+                // 2. Linhas p e q (pares em paralelo)
+                pool.invoke(new LinhasTask(a, ps, qs, cs, ss, 0, numPares, LIMIAR_PEQUENO));
+                // 3. Colunas p e q de A e V (linhas da matriz em paralelo)
+                pool.invoke(new ColunasTask(a, v, ps, qs, cs, ss, numPares, 0, d, LIMIAR_PEQUENO));
+
+                // Remove o resíduo numérico dos elementos anulados
+                for (int t = 0; t < numPares; t++) {
+                    a[ps[t]][qs[t]] = 0.0;
+                    a[qs[t]][ps[t]] = 0.0;
+                }
+            }
+        }
+    }
+
+    /** Round-robin: ordem[0] fica fixo; o último vai para a posição 1 e os demais andam uma casa. */
+    private static void girarOrdem(int[] ordem) {
+        int m = ordem.length;
+        if (m <= 2) {
+            return;
+        }
+        int ultimo = ordem[m - 1];
+        System.arraycopy(ordem, 1, ordem, 2, m - 2);
+        ordem[1] = ultimo;
     }
 
     /** Convenção 4: o maior elemento (em módulo) do autovetor fica positivo. */
@@ -433,6 +537,160 @@ public class ForkJoinPCA implements PCAAlgorithm {
                 }
             }
             return resultado;
+        }
+    }
+
+    /** Etapa 7: transformed[i][c] = produto escalar de centered[i] com components[c], para i em [inicio, fim). */
+    private static class ProjecaoTask extends RecursiveAction {
+        private final double[][] centered, components, transformed;
+        private final int inicio, fim, d, k, threshold;
+
+        ProjecaoTask(double[][] centered, double[][] components, double[][] transformed,
+                     int inicio, int fim, int d, int k, int threshold) {
+            this.centered = centered;
+            this.components = components;
+            this.transformed = transformed;
+            this.inicio = inicio;
+            this.fim = fim;
+            this.d = d;
+            this.k = k;
+            this.threshold = threshold;
+        }
+
+        @Override
+        protected void compute() {
+            if (fim - inicio <= threshold) {
+                for (int i = inicio; i < fim; i++) {
+                    double[] x = centered[i];
+                    double[] saida = new double[k];
+                    for (int c = 0; c < k; c++) {
+                        double[] componente = components[c];
+                        double soma = 0.0;
+                        for (int j = 0; j < d; j++) {
+                            soma += x[j] * componente[j];
+                        }
+                        saida[c] = soma;
+                    }
+                    transformed[i] = saida;
+                }
+                return;
+            }
+
+            int meio = (inicio + fim) / 2;
+            ProjecaoTask esquerda = new ProjecaoTask(centered, components, transformed, inicio, meio, d, k, threshold);
+            ProjecaoTask direita  = new ProjecaoTask(centered, components, transformed, meio, fim, d, k, threshold);
+
+            esquerda.fork();
+            direita.compute();
+            esquerda.join();
+        }
+    }
+
+    /** Etapa 5b, fase de linhas: para cada par t em [inicio, fim), atualiza as linhas ps[t] e qs[t] de A. */
+    private static class LinhasTask extends RecursiveAction {
+        private final double[][] a;
+        private final int[] ps, qs;
+        private final double[] cs, ss;
+        private final int inicio, fim, threshold;
+
+        LinhasTask(double[][] a, int[] ps, int[] qs, double[] cs, double[] ss,
+                   int inicio, int fim, int threshold) {
+            this.a = a;
+            this.ps = ps;
+            this.qs = qs;
+            this.cs = cs;
+            this.ss = ss;
+            this.inicio = inicio;
+            this.fim = fim;
+            this.threshold = threshold;
+        }
+
+        @Override
+        protected void compute() {
+            if (fim - inicio <= threshold) {
+                int d = a.length;
+                for (int t = inicio; t < fim; t++) {
+                    double c = cs[t];
+                    double s = ss[t];
+                    double[] linhaP = a[ps[t]];
+                    double[] linhaQ = a[qs[t]];
+                    for (int j = 0; j < d; j++) {
+                        double ap = linhaP[j];
+                        double aq = linhaQ[j];
+                        linhaP[j] = c * ap - s * aq;
+                        linhaQ[j] = s * ap + c * aq;
+                    }
+                }
+                return;
+            }
+
+            int meio = (inicio + fim) / 2;
+            LinhasTask esquerda = new LinhasTask(a, ps, qs, cs, ss, inicio, meio, threshold);
+            LinhasTask direita  = new LinhasTask(a, ps, qs, cs, ss, meio, fim, threshold);
+
+            esquerda.fork();
+            direita.compute();
+            esquerda.join();
+        }
+    }
+
+    /**
+     * Etapa 5b, fase de colunas: para cada linha i em [inicio, fim), aplica as rotações de
+     * todos os numPares pares às colunas p e q de A e de V. Cada folha só escreve nas suas linhas.
+     */
+    private static class ColunasTask extends RecursiveAction {
+        private final double[][] a, v;
+        private final int[] ps, qs;
+        private final double[] cs, ss;
+        private final int numPares, inicio, fim, threshold;
+
+        ColunasTask(double[][] a, double[][] v, int[] ps, int[] qs, double[] cs, double[] ss,
+                    int numPares, int inicio, int fim, int threshold) {
+            this.a = a;
+            this.v = v;
+            this.ps = ps;
+            this.qs = qs;
+            this.cs = cs;
+            this.ss = ss;
+            this.numPares = numPares;
+            this.inicio = inicio;
+            this.fim = fim;
+            this.threshold = threshold;
+        }
+
+        @Override
+        protected void compute() {
+            if (fim - inicio <= threshold) {
+                for (int i = inicio; i < fim; i++) {
+                    double[] linhaA = a[i];
+                    double[] linhaV = v[i];
+                    for (int t = 0; t < numPares; t++) {
+                        int p = ps[t];
+                        int q = qs[t];
+                        double c = cs[t];
+                        double s = ss[t];
+
+                        double ap = linhaA[p];
+                        double aq = linhaA[q];
+                        linhaA[p] = c * ap - s * aq;
+                        linhaA[q] = s * ap + c * aq;
+
+                        double vp = linhaV[p];
+                        double vq = linhaV[q];
+                        linhaV[p] = c * vp - s * vq;
+                        linhaV[q] = s * vp + c * vq;
+                    }
+                }
+                return;
+            }
+
+            int meio = (inicio + fim) / 2;
+            ColunasTask esquerda = new ColunasTask(a, v, ps, qs, cs, ss, numPares, inicio, meio, threshold);
+            ColunasTask direita  = new ColunasTask(a, v, ps, qs, cs, ss, numPares, meio, fim, threshold);
+
+            esquerda.fork();
+            direita.compute();
+            esquerda.join();
         }
     }
 }
