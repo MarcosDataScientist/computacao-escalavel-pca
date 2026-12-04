@@ -101,24 +101,48 @@ public class ForkJoinPCA implements PCAAlgorithm {
             jacobiSequencial(a, v);
             // Agora: a[j][j] = autovalor j, e a coluna j de v = autovetor j
 
-            if (DEBUG) {
-                double[] autovaloresDebug = new double[d];
-                for (int j = 0; j < d; j++) {
-                    autovaloresDebug[j] = a[j][j];
-                }
-                java.util.Arrays.sort(autovaloresDebug);   // crescente (só para conferir)
-                System.out.print("5 maiores autovalores =");
-                for (int c = 0; c < Math.min(5, d); c++) {
-                    System.out.print(" " + autovaloresDebug[d - 1 - c]);
-                }
-                System.out.println();
+            // Etapa 6: ordenação / seleção top-k
+            final int k = numComponents;
+            final double[] autovalores = new double[d];
+            double total = 0.0;
+            for (int j = 0; j < d; j++) {
+                autovalores[j] = a[j][j];
+                total += a[j][j];           // soma de TODOS os autovalores (= traço da covariância)
             }
 
-            throw new UnsupportedOperationException("Etapas 6 e 7 ainda não implementadas");
+            final int[] top = pool.invoke(new TopKTask(autovalores, 0, d, k, LIMIAR_PEQUENO));
+
+            final double[] eigenvalues = new double[k];
+            final double[] explainedVarianceRatio = new double[k];
+            final double[][] components = new double[k][d];   // formato [k][D]: uma linha por componente
+            for (int c = 0; c < k; c++) {
+                eigenvalues[c] = autovalores[top[c]];
+                explainedVarianceRatio[c] = (total > 0) ? eigenvalues[c] / total : 0.0;
+                for (int j = 0; j < d; j++) {
+                    components[c][j] = v[j][top[c]];          // coluna de v vira linha de components
+                }
+                fixarSinal(components[c]);
+            }
+
+            if (DEBUG) {
+                System.out.println("eigenvalues = " + java.util.Arrays.toString(eigenvalues));
+                System.out.println("explainedVarianceRatio = " + java.util.Arrays.toString(explainedVarianceRatio));
+                System.out.println("components[0][0..9] = " + java.util.Arrays.toString(
+                        java.util.Arrays.copyOf(components[0], Math.min(10, d))));
+            }
+
+            throw new UnsupportedOperationException("Etapa 7 ainda não implementada");
         } finally {
             pool.shutdown();
         }
     }
+
+    /**
+     * Limiar das etapas que trabalham sobre as D colunas (top-k e, depois, o Jacobi paralelo).
+     * PROVISÓRIO: o --threshold é pensado para as 150 mil linhas; com só 54 valores ele
+     * nunca dividiria. A decisão final (fixo ou derivado do --threshold) ainda está em aberto.
+     */
+    private static final int LIMIAR_PEQUENO = 8;
 
     // ===================== Jacobi (Etapa 5) =====================
 
@@ -197,6 +221,21 @@ public class ForkJoinPCA implements PCAAlgorithm {
         // Remove o resíduo numérico do elemento que acabou de ser anulado
         a[p][q] = 0.0;
         a[q][p] = 0.0;
+    }
+
+    /** Convenção 4: o maior elemento (em módulo) do autovetor fica positivo. */
+    private static void fixarSinal(double[] vetor) {
+        int maior = 0;
+        for (int j = 1; j < vetor.length; j++) {
+            if (Math.abs(vetor[j]) > Math.abs(vetor[maior])) {
+                maior = j;
+            }
+        }
+        if (vetor[maior] < 0) {
+            for (int j = 0; j < vetor.length; j++) {
+                vetor[j] = -vetor[j];
+            }
+        }
     }
 
     // ===================== Tarefas Fork/Join =====================
@@ -333,6 +372,67 @@ public class ForkJoinPCA implements PCAAlgorithm {
                 }
             }
             return covEsquerda;
+        }
+    }
+
+    /**
+     * Etapa 6: índices dos k maiores valores em [inicio, fim), do maior para o menor.
+     * Empate: o menor índice vem primeiro (resultado determinístico).
+     */
+    private static class TopKTask extends RecursiveTask<int[]> {
+        private final double[] valores;
+        private final int inicio, fim, k, threshold;
+
+        TopKTask(double[] valores, int inicio, int fim, int k, int threshold) {
+            this.valores = valores;
+            this.inicio = inicio;
+            this.fim = fim;
+            this.k = k;
+            this.threshold = threshold;
+        }
+
+        @Override
+        protected int[] compute() {
+            if (fim - inicio <= threshold) {
+                // Ordenação por inserção dos índices do pedaço (o pedaço é pequeno)
+                int tamanho = fim - inicio;
+                int[] indices = new int[tamanho];
+                for (int t = 0; t < tamanho; t++) {
+                    int candidato = inicio + t;
+                    int pos = t;
+                    while (pos > 0 && valores[candidato] > valores[indices[pos - 1]]) {
+                        indices[pos] = indices[pos - 1];   // empurra os menores para a direita
+                        pos--;
+                    }
+                    indices[pos] = candidato;
+                }
+                return java.util.Arrays.copyOf(indices, Math.min(k, tamanho));
+            }
+
+            int meio = (inicio + fim) / 2;
+            TopKTask esquerda = new TopKTask(valores, inicio, meio, k, threshold);
+            TopKTask direita  = new TopKTask(valores, meio, fim, k, threshold);
+
+            esquerda.fork();
+            int[] topDireita  = direita.compute();
+            int[] topEsquerda = esquerda.join();
+
+            return juntar(topEsquerda, topDireita);
+        }
+
+        /** Junta duas listas já ordenadas e fica com os k primeiros (como o merge do merge sort). */
+        private int[] juntar(int[] x, int[] y) {
+            int[] resultado = new int[Math.min(k, x.length + y.length)];
+            int i = 0, j = 0;
+            for (int pos = 0; pos < resultado.length; pos++) {
+                // >= : no empate, x (pedaço da esquerda, índices menores) vem primeiro
+                if (i < x.length && (j >= y.length || valores[x[i]] >= valores[y[j]])) {
+                    resultado[pos] = x[i++];
+                } else {
+                    resultado[pos] = y[j++];
+                }
+            }
+            return resultado;
         }
     }
 }
