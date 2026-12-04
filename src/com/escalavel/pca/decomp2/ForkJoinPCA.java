@@ -13,7 +13,7 @@ import java.util.concurrent.RecursiveTask;
  */
 public class ForkJoinPCA implements PCAAlgorithm {
 
-    private static final boolean DEBUG = false;   // true só para conferir; false antes do commit
+    private static final boolean DEBUG = true;   // true só para conferir; false antes do commit
 
     private final int threshold;
 
@@ -131,7 +131,22 @@ public class ForkJoinPCA implements PCAAlgorithm {
                         java.util.Arrays.copyOf(components[0], Math.min(10, d))));
             }
 
-            throw new UnsupportedOperationException("Etapa 7 ainda não implementada");
+            // Etapa 7: projeção dos dados nos k componentes
+            final double[][] transformed = new double[n][];
+            pool.invoke(new ProjecaoTask(centered, components, transformed, 0, n, d, k, threshold));
+
+            if (DEBUG) {
+                double variancia0 = 0.0;
+                for (int i = 0; i < n; i++) {
+                    variancia0 += transformed[i][0] * transformed[i][0];
+                }
+                variancia0 /= (n - 1);
+                System.out.println("variancia da coluna 0 projetada (deve ser = eigenvalues[0]) = " + variancia0);
+                System.out.println("transformed[0] = " + java.util.Arrays.toString(transformed[0]));
+            }
+
+            return new PCAResult(getName(), n, d, k, numThreads, means, cov,
+                    eigenvalues, components, explainedVarianceRatio, transformed);
         } finally {
             pool.shutdown();
         }
@@ -433,6 +448,52 @@ public class ForkJoinPCA implements PCAAlgorithm {
                 }
             }
             return resultado;
+        }
+    }
+
+    /** Etapa 7: transformed[i][c] = produto escalar de centered[i] com components[c], para i em [inicio, fim). */
+    private static class ProjecaoTask extends RecursiveAction {
+        private final double[][] centered, components, transformed;
+        private final int inicio, fim, d, k, threshold;
+
+        ProjecaoTask(double[][] centered, double[][] components, double[][] transformed,
+                     int inicio, int fim, int d, int k, int threshold) {
+            this.centered = centered;
+            this.components = components;
+            this.transformed = transformed;
+            this.inicio = inicio;
+            this.fim = fim;
+            this.d = d;
+            this.k = k;
+            this.threshold = threshold;
+        }
+
+        @Override
+        protected void compute() {
+            if (fim - inicio <= threshold) {
+                for (int i = inicio; i < fim; i++) {
+                    double[] x = centered[i];
+                    double[] saida = new double[k];
+                    for (int c = 0; c < k; c++) {
+                        double[] componente = components[c];
+                        double soma = 0.0;
+                        for (int j = 0; j < d; j++) {
+                            soma += x[j] * componente[j];
+                        }
+                        saida[c] = soma;
+                    }
+                    transformed[i] = saida;
+                }
+                return;
+            }
+
+            int meio = (inicio + fim) / 2;
+            ProjecaoTask esquerda = new ProjecaoTask(centered, components, transformed, inicio, meio, d, k, threshold);
+            ProjecaoTask direita  = new ProjecaoTask(centered, components, transformed, meio, fim, d, k, threshold);
+
+            esquerda.fork();
+            direita.compute();
+            esquerda.join();
         }
     }
 }
